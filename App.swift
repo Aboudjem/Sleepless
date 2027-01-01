@@ -11,7 +11,7 @@
 // disablesleep is runtime-only and resets to 0 on reboot, and that reset is a
 // deliberate safety feature; the app does NOT auto re-arm.
 //
-// UI: clicking the menu-bar coffee cup opens a small native popover with an NSSwitch
+// UI: clicking the menu-bar coffee cup opens a compact native NSMenu with an NSSwitch
 // toggle (the System-Settings control), a state caption, an auto-off timer, the
 // battery-floor slider, a Launch-at-login switch, and Quit. The menu-bar glyph also
 // shows state at a glance.
@@ -40,7 +40,7 @@ import ServiceManagement
 
 // MARK: - Tunables
 private let pollInterval: TimeInterval = 60
-// Battery-floor config (user-adjustable via the popover slider; persisted in UserDefaults).
+// Battery-floor config (user-adjustable via the menu slider; persisted in UserDefaults).
 private let floorKey = "batteryFloorPercent"
 private let floorDefault = 15
 private let floorMin = 5
@@ -90,65 +90,30 @@ private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
     return composed
 }
 
-// Flipped container so popover content lays out top-down with simple frames.
+// Flipped container so menu-row content lays out top-down with simple frames.
 private final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
 // Brand accent (2026 "Liquid Glass" redesign): indigo -> violet -> fuchsia. The
-// violet mid-tone is the single accent the popover uses to communicate the
+// violet mid-tone is the single accent the menu uses to communicate the
 // privileged "awake" state, matching the app icon's gradient mid-stop. These are
 // the only hard-coded colours; everything else stays on system semantic colours so
-// the panel still reads as a first-party control.
-private let brandAccent = NSColor(srgbRed: 139/255.0, green: 92/255.0, blue: 246/255.0, alpha: 1)   // #8B5CF6 violet
+// the menu still reads as a first-party control.
 private let brandAccentSoft = NSColor(srgbRed: 167/255.0, green: 139/255.0, blue: 250/255.0, alpha: 1) // #A78BFA
 
-// Frosted-glass popover backing: a flipped NSVisualEffectView so content still
-// lays out top-down while the panel gets a translucent, blurred material that
-// samples the desktop/windows behind it (system light/dark aware). On macOS 26 the
-// .popover material renders as the system Liquid Glass automatically; we deliberately
-// keep this native (no hand-rolled tint on the surface) so a sudo-touching panel
-// stays visually first-party. Colour lives on the controls, never the surface.
-private final class GlassView: NSVisualEffectView { override var isFlipped: Bool { true } }
-
-// Inset grouping "card" (System Settings rhythm): a flipped, layer-backed container
-// with a subtle, appearance-adaptive fill, a hairline border, and continuous-corner
-// rounding. When `active`, the card carries a faint brand-violet wash + a violet
-// hairline so the privileged "kept awake" state is unmistakable at a glance in the
-// accent colour (Apple's "tint elements, not surfaces" model). Re-resolved on
-// light/dark changes and on state changes via updateLayer.
-private final class CardView: NSView {
-    var active = false { didSet { if active != oldValue { needsDisplay = true } } }
-    override var isFlipped: Bool { true }
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if active {
-            layer?.backgroundColor = brandAccent.withAlphaComponent(dark ? 0.18 : 0.10).cgColor
-            layer?.borderColor = brandAccent.withAlphaComponent(dark ? 0.60 : 0.45).cgColor
-            layer?.borderWidth = 1
-        } else {
-            layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.06)
-                                           : NSColor.black.withAlphaComponent(0.045)).cgColor
-            layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.08)
-                                       : NSColor.black.withAlphaComponent(0.06)).cgColor
-            layer?.borderWidth = 1
-        }
-        layer?.cornerRadius = 11
-        layer?.cornerCurve = .continuous
-    }
-}
-
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private let onGlyph = makeCupGlyph(.on)
     private let offGlyph = makeCupGlyph(.off)
     private let armedGlyph = makeCupGlyph(.armed)
 
-    // Popover UI
-    private let popover = NSPopover()
+    // Menu UI
+    private let menu = NSMenu()
+    private var menuIsOpen = false
+    private var mainRow: NSView!            // main switch + caption; height follows the caption
+    private var timerRow: NSView!           // auto-off timer; grows while a countdown is showing
     private var toggleSwitch: NSSwitch!
-    private var mainCard: CardView!         // group-1 card; gets the brand-violet wash when awake
     private var headerMark: NSImageView!    // header coffee mark; tints violet when awake
     private var captionLabel: NSTextField!
     private var floorValueLabel: NSTextField!
@@ -156,7 +121,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var autoOffControl: NSSegmentedControl!
     private var countdownLabel: NSTextField!
     private var loginSwitch: NSSwitch!
-    private var clickMonitor: Any?
     private var batteryFloorPercent = floorDefault
     private var isOn = false
     private var userForcedOn = false   // user deliberately turned it on; honor over the Low Power Mode auto-off (the hard battery floor still wins)
@@ -164,11 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Auto-off timer (in-memory; dies on quit, never survives a reboot)
     private var autoOffMinutes = 0           // 0 = none (stay on until off), 60, or 120
     private var keepAwakeTimer: Timer?       // one-shot: flips sleep back on when it fires
-    private var countdownTicker: Timer?      // 1 Hz label refresh, only while the popover is open
+    private var countdownTicker: Timer?      // 1 Hz label refresh, only while the menu is open
     private var timerEndDate: Date?
 
-    private let popoverWidth: CGFloat = 320
-    private let popoverHeight: CGFloat = 432
+    private let menuWidth: CGFloat = 264
+    private let rowPad: CGFloat = 14         // lines custom rows up with native menu-item text
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -176,147 +140,152 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.image = offGlyph
-            button.action = #selector(statusClicked)
-            button.target = self
         }
-        popover.behavior = .applicationDefined   // app-managed dismissal (no transient close/reopen flicker)
-        popover.animates = true
-        popover.contentSize = NSSize(width: popoverWidth, height: popoverHeight)
-        popover.contentViewController = makeContentController()
+        buildMenu()
+        statusItem.menu = menu   // AppKit handles opening, placement, highlight and dismissal
 
         refresh()   // reflect TRUE system state on launch (never a stale assumption)
-        timer = Timer.scheduledTimer(timeInterval: pollInterval, target: self,
-                                     selector: #selector(poll), userInfo: nil, repeats: true)
+        timer = makeTimer(pollInterval, #selector(poll), repeats: true)
     }
 
-    // MARK: - Popover content (native NSSwitch toggle, macOS-aligned)
-    private func makeContentController() -> NSViewController {
-        let W = popoverWidth, pad: CGFloat = 16
+    // Timers run in the common modes: an open menu keeps the run loop in event-tracking
+    // mode, where a default-mode timer would neither tick nor fire.
+    private func makeTimer(_ interval: TimeInterval, _ action: Selector, repeats: Bool) -> Timer {
+        let t = Timer(timeInterval: interval, target: self, selector: action, userInfo: nil, repeats: repeats)
+        RunLoop.main.add(t, forMode: .common)
+        return t
+    }
+
+    // MARK: - Menu content (native NSMenu; control rows are custom item views)
+    private func buildMenu() {
+        let W = menuWidth, pad = rowPad
         let contentW = W - pad * 2
-        let ci: CGFloat = 12                 // card inner padding
-        let cw = contentW - ci * 2           // card inner content width
+        let rowFont = NSFont.menuFont(ofSize: 13)
+        let smallFont = NSFont.menuFont(ofSize: 11)
 
-        // Standard system popover material: untinted, no forced emphasis, so it reads
-        // as a first-party control (like the Wi-Fi / Sound / Battery popovers), not a
-        // themed panel. NSPopover supplies its own corner, shadow, and arrow.
-        let root = GlassView(frame: NSRect(x: 0, y: 0, width: W, height: popoverHeight))
-        root.material = .popover
-        root.blendingMode = .behindWindow
-        root.state = .followsWindowActiveState
-
-        // Header: small coffee mark + "Sleepless" (quiet system glyph, not a branded logo).
-        // The mark tints to the brand violet while the Mac is kept awake.
-        let mark = NSImageView(frame: NSRect(x: pad, y: 14, width: 18, height: 18))
-        let headerCup = makeCupGlyph(.on); headerCup.isTemplate = true
-        mark.image = headerCup
-        mark.contentTintColor = .labelColor
-        root.addSubview(mark)
-        headerMark = mark
-        let title = makeLabel("Sleepless", font: .systemFont(ofSize: 14, weight: .semibold), color: .labelColor)
-        title.frame = NSRect(x: pad + 24, y: 14, width: contentW - 24, height: 20)
-        root.addSubview(title)
-
-        // Grouped inset cards (System Settings rhythm) replace per-row hairline separators.
-        func makeCard(_ rect: NSRect) -> CardView {
-            let c = CardView(frame: rect)
-            c.wantsLayer = true
-            root.addSubview(c)
-            return c
+        func addRow(height: CGFloat) -> NSView {
+            let v = FlippedView(frame: NSRect(x: 0, y: 0, width: W, height: height))
+            let item = NSMenuItem()
+            item.view = v
+            menu.addItem(item)
+            return v
         }
-        let swProto = NSSwitch().intrinsicContentSize
-        let swW = swProto.width > 0 ? swProto.width : 38
-        let swH = swProto.height > 0 ? swProto.height : 21
+        // Right-align a control and centre it on a text line starting at `y`, 18 pt tall.
+        func placeTrailing(_ control: NSControl, in row: NSView, y: CGFloat) {
+            control.sizeToFit()
+            let size = control.frame.size
+            control.frame = NSRect(x: W - pad - size.width, y: y + (18 - size.height) / 2,
+                                   width: size.width, height: size.height)
+            row.addSubview(control)
+        }
 
-        // GROUP 1 — main switch + state caption
-        let g1y: CGFloat = 46, g1h: CGFloat = 84
-        let g1 = makeCard(NSRect(x: pad, y: g1y, width: contentW, height: g1h))
-        mainCard = g1
-        let rowLabel = makeLabel("Keep awake with lid closed", font: .systemFont(ofSize: 13), color: .labelColor)
-        rowLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 22)
-        g1.addSubview(rowLabel)
+        // Header: small coffee mark + "Sleepless". The mark tints to the brand violet
+        // while the Mac is kept awake.
+        let header = addRow(height: 26)
+        let mark = NSImageView(frame: NSRect(x: pad, y: 4, width: 18, height: 18))
+        mark.image = makeCupGlyph(.on)
+        mark.contentTintColor = .labelColor
+        header.addSubview(mark)
+        headerMark = mark
+        let title = makeLabel("Sleepless", font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor)
+        title.frame = NSRect(x: pad + 24, y: 5, width: contentW - 24, height: 17)
+        header.addSubview(title)
+        menu.addItem(.separator())
+
+        // Main switch + state caption (height set by layoutRows)
+        mainRow = addRow(height: 40)
+        let rowLabel = makeLabel("Keep awake with lid closed", font: rowFont, color: .labelColor)
+        rowLabel.frame = NSRect(x: pad, y: 4, width: contentW - 48, height: 18)
+        mainRow.addSubview(rowLabel)
         toggleSwitch = NSSwitch()
+        toggleSwitch.controlSize = .small
         toggleSwitch.target = self
         toggleSwitch.action = #selector(switchToggled(_:))
-        toggleSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + (22 - swH) / 2, width: swW, height: swH)
-        g1.addSubview(toggleSwitch)
-        captionLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-        captionLabel.frame = NSRect(x: ci, y: ci + 30, width: cw, height: 32)
+        placeTrailing(toggleSwitch, in: mainRow, y: 4)
+        captionLabel = makeLabel("", font: smallFont, color: .secondaryLabelColor)
         captionLabel.usesSingleLineMode = false
         captionLabel.lineBreakMode = .byWordWrapping
-        captionLabel.maximumNumberOfLines = 2
+        captionLabel.maximumNumberOfLines = 0
         captionLabel.cell?.wraps = true
-        g1.addSubview(captionLabel)
+        mainRow.addSubview(captionLabel)
+        menu.addItem(.separator())
 
-        // GROUP 2 — auto-off timer (label + segmented [Off | 1h | 2h] + countdown)
-        let g2y = g1y + g1h + 12, g2h: CGFloat = 78
-        let g2 = makeCard(NSRect(x: pad, y: g2y, width: contentW, height: g2h))
-        let timerLabel = makeLabel("Auto-off timer", font: .systemFont(ofSize: 13), color: .labelColor)
-        timerLabel.frame = NSRect(x: ci, y: ci + 3, width: 110, height: 22)
-        g2.addSubview(timerLabel)
+        // Auto-off timer (label + segmented [Off | 1h | 2h] + countdown)
+        timerRow = addRow(height: 28)
+        let timerLabel = makeLabel("Auto-off timer", font: rowFont, color: .labelColor)
+        timerLabel.frame = NSRect(x: pad, y: 5, width: 110, height: 18)
+        timerRow.addSubview(timerLabel)
         autoOffControl = NSSegmentedControl(labels: ["Off", "1h", "2h"],
                                             trackingMode: .selectOne,
                                             target: self, action: #selector(autoOffChanged(_:)))
         autoOffControl.selectedSegment = 0
-        autoOffControl.controlSize = .regular
+        autoOffControl.controlSize = .small
         autoOffControl.segmentStyle = .automatic
-        autoOffControl.sizeToFit()
-        let segSize = autoOffControl.frame.size
-        let segW = segSize.width > 0 ? segSize.width : 150
-        autoOffControl.frame = NSRect(x: contentW - ci - segW, y: ci, width: segW, height: max(segSize.height, 24))
-        g2.addSubview(autoOffControl)
-        countdownLabel = makeLabel("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
-        countdownLabel.frame = NSRect(x: ci, y: ci + 36, width: cw, height: 16)
-        g2.addSubview(countdownLabel)
+        placeTrailing(autoOffControl, in: timerRow, y: 5)
+        countdownLabel = makeLabel("", font: smallFont, color: .secondaryLabelColor)
+        countdownLabel.frame = NSRect(x: pad, y: 25, width: contentW, height: 14)
+        timerRow.addSubview(countdownLabel)
+        menu.addItem(.separator())
 
-        // GROUP 3 — battery-floor (label + value + slider + min/max hints)
-        let g3y = g2y + g2h + 12, g3h: CGFloat = 92
-        let g3 = makeCard(NSRect(x: pad, y: g3y, width: contentW, height: g3h))
-        let floorLabel = makeLabel("Auto-off at low battery", font: .systemFont(ofSize: 13), color: .labelColor)
-        floorLabel.frame = NSRect(x: ci, y: ci, width: cw - 54, height: 18)
-        g3.addSubview(floorLabel)
+        // Battery floor (label + value, then slider between its min/max hints)
+        let floorRow = addRow(height: 48)
+        let floorLabel = makeLabel("Auto-off at low battery", font: rowFont, color: .labelColor)
+        floorLabel.frame = NSRect(x: pad, y: 4, width: contentW - 54, height: 18)
+        floorRow.addSubview(floorLabel)
         floorValueLabel = makeLabel("\(batteryFloorPercent)%", font: .systemFont(ofSize: 13, weight: .semibold), color: .secondaryLabelColor)
         floorValueLabel.alignment = .right
-        floorValueLabel.frame = NSRect(x: contentW - ci - 54, y: ci, width: 54, height: 18)
-        g3.addSubview(floorValueLabel)
+        floorValueLabel.frame = NSRect(x: W - pad - 54, y: 4, width: 54, height: 18)
+        floorRow.addSubview(floorValueLabel)
+        let hintW: CGFloat = 28
+        let minHint = makeLabel("\(floorMin)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
+        minHint.frame = NSRect(x: pad, y: 27, width: hintW, height: 13)
+        floorRow.addSubview(minHint)
+        let maxHint = makeLabel("\(floorMax)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
+        maxHint.alignment = .right
+        maxHint.frame = NSRect(x: W - pad - hintW, y: 27, width: hintW, height: 13)
+        floorRow.addSubview(maxHint)
         floorSlider = NSSlider(value: Double(batteryFloorPercent), minValue: Double(floorMin), maxValue: Double(floorMax),
                                target: self, action: #selector(floorSliderChanged(_:)))
         floorSlider.isContinuous = true          // live update while dragging
-        floorSlider.controlSize = .regular
-        floorSlider.frame = NSRect(x: ci, y: ci + 26, width: cw, height: 20)
-        g3.addSubview(floorSlider)
-        let minHint = makeLabel("\(floorMin)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
-        minHint.frame = NSRect(x: ci, y: ci + 50, width: 34, height: 13)
-        g3.addSubview(minHint)
-        let maxHint = makeLabel("\(floorMax)%", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
-        maxHint.alignment = .right
-        maxHint.frame = NSRect(x: contentW - ci - 34, y: ci + 50, width: 34, height: 13)
-        g3.addSubview(maxHint)
+        floorSlider.controlSize = .small
+        floorSlider.frame = NSRect(x: pad + hintW, y: 25, width: contentW - hintW * 2, height: 18)
+        floorRow.addSubview(floorSlider)
+        menu.addItem(.separator())
 
-        // GROUP 4 — launch at login (off by default; never auto-enables sleep prevention)
-        let g4y = g3y + g3h + 12, g4h: CGFloat = 46
-        let g4 = makeCard(NSRect(x: pad, y: g4y, width: contentW, height: g4h))
-        let loginLabel = makeLabel("Launch at login", font: .systemFont(ofSize: 13), color: .labelColor)
-        loginLabel.frame = NSRect(x: ci, y: ci, width: cw - swW - 8, height: 22)
-        g4.addSubview(loginLabel)
+        // Launch at login (off by default; never auto-enables sleep prevention)
+        let loginRow = addRow(height: 26)
+        let loginLabel = makeLabel("Launch at login", font: rowFont, color: .labelColor)
+        loginLabel.frame = NSRect(x: pad, y: 4, width: contentW - 48, height: 18)
+        loginRow.addSubview(loginLabel)
         loginSwitch = NSSwitch()
+        loginSwitch.controlSize = .small
         loginSwitch.target = self
         loginSwitch.action = #selector(loginToggled(_:))
         loginSwitch.state = loginItemEnabled() ? .on : .off
-        loginSwitch.frame = NSRect(x: contentW - ci - swW, y: ci + (22 - swH) / 2, width: swW, height: swH)
-        g4.addSubview(loginSwitch)
+        placeTrailing(loginSwitch, in: loginRow, y: 4)
+        menu.addItem(.separator())
 
-        // Footer — Quit (separated by space, not a hairline)
-        let quit = NSButton(title: "Quit Sleepless", target: self, action: #selector(quit))
-        quit.controlSize = .regular
-        quit.bezelStyle = .rounded
-        quit.sizeToFit()
-        let qs = quit.frame.size
-        quit.frame = NSRect(x: W - pad - qs.width, y: g4y + g4h + 12, width: qs.width, height: qs.height)
-        root.addSubview(quit)
+        let quitItem = NSMenuItem(title: "Quit Sleepless", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        menu.delegate = self
+    }
 
-        let vc = NSViewController()
-        vc.view = root
-        return vc
+    // Fit the two variable-height rows to their text; an open menu resizes to match.
+    private func layoutRows() {
+        guard let mainRow, let timerRow else { return }
+        let contentW = menuWidth - rowPad * 2
+        let bounds = NSRect(x: 0, y: 0, width: contentW, height: .greatestFiniteMagnitude)
+        let captionH = ceil(captionLabel.cell?.cellSize(forBounds: bounds).height ?? 14)
+        captionLabel.frame = NSRect(x: rowPad, y: 24, width: contentW, height: captionH)
+        setHeight(24 + captionH + 4, of: mainRow)
+        setHeight(countdownLabel.stringValue.isEmpty ? 28 : 43, of: timerRow)
+    }
+
+    private func setHeight(_ height: CGFloat, of row: NSView) {
+        if row.frame.height != height {
+            row.setFrameSize(NSSize(width: row.frame.width, height: height))
+        }
     }
 
     private func makeLabel(_ s: String, font: NSFont, color: NSColor) -> NSTextField {
@@ -329,62 +298,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return t
     }
 
-    // MARK: - Click the menu-bar cup to open/close the popover
-    @objc private func statusClicked() {
-        if popover.isShown { closePopover() } else { openPopover() }
-    }
-
-    private func openPopover() {
+    // MARK: - Menu open/close
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
         refresh()                              // sync switch/caption to TRUE state before showing
-        loginSwitch?.state = loginItemEnabled() ? .on : .off
-        guard let button = statusItem.button else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        loginSwitch.state = loginItemEnabled() ? .on : .off
         if keepAwakeTimer != nil { startCountdownTicker() }
-        updateCountdownLabel()
-        // Close when the user clicks anywhere outside the app (status bar, another app, desktop).
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
-        }
     }
 
-    private func closePopover() {
-        popover.performClose(nil)
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
         countdownTicker?.invalidate(); countdownTicker = nil   // stop the 1 Hz label refresh (keep-awake timer keeps running)
-        if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) {
-        if performToggle(wantOn: sender.state == .on) {
-            sender.state = .off   // setup needed / failed: reflect reality (performToggle notified)
-        }
+        performToggle(wantOn: sender.state == .on)
     }
 
-    // Core keep-awake toggle, decoupled from the UI sender. Returns true ONLY when the user
-    // must act (the passwordless grant is missing and setup did not complete) so the caller can
-    // reflect OFF. The decision to prompt is made on the REAL sudo result (see setDisableSleep),
-    // never by re-reading SleepDisabled: a successful sudo means the command ran, even if a
-    // safety net (Low Power Mode / battery floor) legitimately turns sleep back on afterwards —
-    // which must NOT be mistaken for "permission missing" and trigger a password prompt. This
-    // unobservable, state-proxy decision is what made earlier releases re-prompt spuriously.
-    @discardableResult
-    private func performToggle(wantOn: Bool) -> Bool {
-        var result = setDisableSleep(wantOn)
+    // Core keep-awake toggle. The decision to prompt is made on the REAL sudo result (see
+    // setDisableSleep), never by re-reading SleepDisabled: a successful sudo means the command
+    // ran, even if a safety net (Low Power Mode / battery floor) legitimately turns sleep back
+    // on afterwards — which must NOT be mistaken for "permission missing" and trigger a password
+    // prompt. That unobservable, state-proxy decision is what made earlier releases re-prompt
+    // spuriously.
+    private func performToggle(wantOn: Bool) {
+        let result = setDisableSleep(wantOn)
         // Only a genuinely MISSING grant warrants the one-time native-auth setup. A successful
         // sudo (.ok) — or any other failure — never re-prompts here.
         if wantOn, result == .grantMissing {
-            if installGrantViaAuth() { result = setDisableSleep(true) }
-            if result != .ok {
-                notify("Couldn't keep awake. The permission isn't set up yet.")
-                return true
+            toggleSwitch.state = .off
+            // A modal alert can't run inside menu tracking: close the menu, then continue once
+            // the run loop is back in its default mode.
+            menu.cancelTracking()
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated { self?.setUpGrantThenTurnOn() }
             }
+            return
         }
+        finishToggle(wantOn: wantOn, result: result)
+    }
+
+    private func setUpGrantThenTurnOn() {
+        guard installGrantViaAuth(), setDisableSleep(true) == .ok else {
+            refresh()
+            notify("Couldn't keep awake. The permission isn't set up yet.")
+            return
+        }
+        finishToggle(wantOn: true, result: .ok)
+    }
+
+    private func finishToggle(wantOn: Bool, result: ToggleResult) {
         // A deliberate, successful turn-on wins over the Low Power Mode auto-off (hard floor still wins).
         userForcedOn = wantOn && result == .ok
         refresh()                              // applies UI + safety nets; switch reflects reality
         if isOn, autoOffMinutes > 0 { startKeepAwakeTimer(minutes: autoOffMinutes) }
-        return false
     }
 
     // Install the one-time scoped grant via a SINGLE native macOS authorization (the
@@ -460,9 +427,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard minutes > 0, isOn else { updateCountdownLabel(); return }
         let seconds = TimeInterval(minutes * 60)
         timerEndDate = Date().addingTimeInterval(seconds)
-        keepAwakeTimer = Timer.scheduledTimer(timeInterval: seconds, target: self,
-                                              selector: #selector(keepAwakeTimerFired), userInfo: nil, repeats: false)
-        if popover.isShown { startCountdownTicker() }
+        keepAwakeTimer = makeTimer(seconds, #selector(keepAwakeTimerFired), repeats: false)
+        if menuIsOpen { startCountdownTicker() }
         updateCountdownLabel()
     }
 
@@ -483,19 +449,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startCountdownTicker() {
         countdownTicker?.invalidate()
-        countdownTicker = Timer.scheduledTimer(timeInterval: 1, target: self,
-                                               selector: #selector(countdownTick), userInfo: nil, repeats: true)
+        countdownTicker = makeTimer(1, #selector(countdownTick), repeats: true)
     }
 
     @objc private func countdownTick() { updateCountdownLabel() }
 
     private func updateCountdownLabel() {
-        guard let end = timerEndDate, isOn else { countdownLabel?.stringValue = ""; return }
+        countdownLabel?.stringValue = countdownText()
+        layoutRows()
+    }
+
+    private func countdownText() -> String {
+        guard let end = timerEndDate, isOn else { return "" }
         let remaining = Int(end.timeIntervalSinceNow.rounded())
-        guard remaining > 0 else { countdownLabel?.stringValue = ""; return }
+        guard remaining > 0 else { return "" }
         let h = remaining / 3600, m = (remaining % 3600) / 60, s = remaining % 60
         let t = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
-        countdownLabel?.stringValue = "Auto-off in \(t)"
+        return "Auto-off in \(t)"
     }
 
     // MARK: - Launch at login (Feature 2) — OFF by default; never re-enables sleep prevention
@@ -543,7 +513,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         toggleSwitch?.state = on ? .on : .off
         // Brand-violet accent communicates the privileged "awake" state at a glance.
-        mainCard?.active = on
         headerMark?.contentTintColor = on ? brandAccentSoft : .labelColor
         renderText()
         updateCountdownLabel()

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Clicking the menu-bar icon now opens a compact native menu instead of a large popover
+  panel. It sits directly under the menu bar like other menu-bar apps, is narrower and
+  much shorter, and grows only when there is a countdown or longer caption to show. All
+  controls are the same.
+
 ## [1.2.7] - 2026-06-03
 
 ### Changed
